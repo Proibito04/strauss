@@ -1,0 +1,14 @@
+[Unit]
+Description=Strauss local task scheduler
+
+[Service]
+Type=simple
+ExecStartPre="%h/.local/bin/strauss" unit-pause
+ExecStart="%h/.local/bin/strauss" unit-scheduler
+# Active task supervisors must survive a scheduler restart.
+KillMode=process
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=default.target

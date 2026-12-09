@@ -34,16 +34,17 @@ class CommandTests(unittest.TestCase):
         self.assertEqual(command, ["/bin/agy", "--mode", "plan", "--output-format", "json", "--print=--review this"])
 
     def test_claude_prompt_is_after_option_separator(self):
-        with mock.patch.object(bridge, "agent_binary", return_value="/bin/claude"):
+        with (mock.patch.dict(bridge.AGENTS, {"claude": bridge.DEFAULT_AGENTS["claude"]}),
+              mock.patch.object(bridge, "agent_binary", return_value="/bin/claude")):
             command = bridge.cli_command("claude", "--review this", "implement")
         self.assertEqual(command[-2:], ["--", "--review this"])
-        self.assertIn("acceptEdits", command)
+        self.assertNotIn("--permission-mode", command)
 
-    def test_opencode_implementation_is_explicitly_automatic(self):
+    def test_opencode_implementation_respects_native_permissions(self):
         with mock.patch.object(bridge, "agent_binary", return_value="/bin/opencode"):
             command = bridge.cli_command("opencode", "implement task", "implement")
         self.assertIn("--standalone", command)
-        self.assertIn("--auto", command)
+        self.assertNotIn("--auto", command)
         self.assertEqual(command[-2:], ["--", "implement task"])
 
     def test_agent_binary_uses_named_override(self):

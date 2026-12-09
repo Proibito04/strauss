@@ -1,0 +1,12 @@
+[Unit]
+Description=Strauss loopback monitoring dashboard
+After=strauss-scheduler.service
+
+[Service]
+Type=simple
+ExecStart="%h/.local/bin/strauss" unit-dashboard
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=default.target
