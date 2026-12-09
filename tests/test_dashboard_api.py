@@ -182,6 +182,27 @@ class DashboardApiTests(unittest.TestCase):
         self.get("/api/health", 503)
         self.get("/api/tasks", 503)
 
+    def test_logs_desc_param_reverses_order_across_page_boundary(self):
+        self.create_task("seq")
+        task_store.start(self.store, "seq")
+        for i in range(7):
+            task_store.append_log(self.store, "seq", f"step {i}")
+        asc_ids = [e["id"] for e in self.get("/api/tasks/seq/logs?limit=20")["events"]]
+
+        # Full desc page is exact reverse of ascending
+        desc_ids = [e["id"] for e in self.get("/api/tasks/seq/logs?limit=20&desc=true")["events"]]
+        self.assertEqual(desc_ids, list(reversed(asc_ids)))
+
+        # Two-page split: pages concatenate to the full desc order
+        page1 = self.get("/api/tasks/seq/logs?limit=5&desc=true")
+        self.assertIsNotNone(page1["next_offset"])
+        page2 = self.get(f"/api/tasks/seq/logs?limit=5&desc=true&offset={page1['next_offset']}")
+        self.assertIsNone(page2["next_offset"])
+        p1_ids = [e["id"] for e in page1["events"]]
+        p2_ids = [e["id"] for e in page2["events"]]
+        self.assertEqual(p1_ids + p2_ids, desc_ids)
+
+
     def test_cancellation_requires_same_origin_and_current_task(self):
         queued = self.create_task("cancel-me")
         route = "/api/tasks/cancel-me/cancel"

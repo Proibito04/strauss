@@ -19,7 +19,7 @@
 			encodeURIComponent(taskId) +
 			'/logs?limit=' +
 			(compact ? 6 : 20) +
-			'&offset=' +
+			'&desc=true&offset=' +
 			offset
 	);
 </script>
@@ -71,6 +71,8 @@
 			{#if !compact && (offset || logs.data.next_offset !== null)}
 				<Pager
 					label={'Events ' + (offset + 1) + '–' + (offset + logs.data.events.length)}
+					previousLabel="Newer"
+					nextLabel="Older"
 					previous={offsets.length > 1
 						? () => {
 								offsets = offsets.slice(0, -1);
