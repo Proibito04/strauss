@@ -322,12 +322,13 @@ def list_tasks(path, *, status=None, repository=None, q=None, limit=20, offset=0
             "next_offset": offset + limit if len(rows) > limit else None}
 
 
-def logs(path, task_id, *, limit=20, offset=0):
+def logs(path, task_id, *, limit=20, offset=0, desc=False):
     _pagination(limit, offset)
+    order = "DESC" if desc else "ASC"
     with _transaction(path) as db:
         _row(db, task_id)
-        rows = db.execute("""SELECT id,status,created_at,output,error,usage,exit_code,timed_out,
-            duration_seconds FROM task_events WHERE task_id=? ORDER BY id LIMIT ? OFFSET ?""",
+        rows = db.execute(f"""SELECT id,status,created_at,output,error,usage,exit_code,timed_out,
+            duration_seconds FROM task_events WHERE task_id=? ORDER BY id {order} LIMIT ? OFFSET ?""",
             (task_id, limit + 1, offset))
         events = []
         size = 0

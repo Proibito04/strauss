@@ -4,11 +4,15 @@
 	let {
 		label,
 		previous,
-		next
+		next,
+		previousLabel = 'Previous',
+		nextLabel = 'Next'
 	}: {
 		label: string;
 		previous?: (() => void) | null;
 		next?: (() => void) | null;
+		previousLabel?: string;
+		nextLabel?: string;
 	} = $props();
 </script>
 
@@ -16,10 +20,10 @@
 	<span>{label}</span>
 	<div>
 		<Button variant="outline" size="xs" disabled={!previous} onclick={() => previous?.()}>
-			<ChevronLeft size={14} />Previous
+			<ChevronLeft size={14} />{previousLabel}
 		</Button>
 		<Button variant="outline" size="xs" disabled={!next} onclick={() => next?.()}>
-			Next<ChevronRight size={14} />
+			{nextLabel}<ChevronRight size={14} />
 		</Button>
 	</div>
 </div>

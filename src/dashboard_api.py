@@ -145,8 +145,8 @@ def create_app(db_path=None, static_dir=BUILD_DIR):
         return record
 
     @app.get("/api/tasks/{task_id}/logs")
-    def logs(task_id: TaskID, limit: Limit = 20, offset: Offset = 0):
-        result = task_store.logs(db_path, task_id, limit=limit, offset=offset)
+    def logs(task_id: TaskID, limit: Limit = 20, offset: Offset = 0, desc: bool = False):
+        result = task_store.logs(db_path, task_id, limit=limit, offset=offset, desc=desc)
         for event in result["events"]:
             for field in ("output", "error"):
                 if event[field]:

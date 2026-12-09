@@ -221,6 +221,33 @@ class TaskStoreTests(unittest.TestCase):
         self.assertEqual(sum(len(e["output"]) for e in second["events"]), store.MAX_OUTPUT)
         self.assertEqual(len(store.get(self.path, "large")["error"]), store.MAX_ERROR)
 
+    def test_desc_ordering_across_page_boundary_and_timeline_subset(self):
+        store.create(self.path, self.record("seq"))
+        store.start(self.path, "seq")
+        for i in range(7):
+            store.append_log(self.path, "seq", f"step {i}")
+        # 9 events total: queued + running + 7 running (append_log)
+        asc_ids = [e["id"] for e in store.logs(self.path, "seq", limit=20)["events"]]
+        self.assertEqual(len(asc_ids), 9)
+
+        # Full desc page equals asc reversed exactly
+        desc_ids = [e["id"] for e in store.logs(self.path, "seq", limit=20, desc=True)["events"]]
+        self.assertEqual(desc_ids, list(reversed(asc_ids)))
+
+        # Compact-six slice matches last 6 asc IDs reversed
+        six = [e["id"] for e in store.logs(self.path, "seq", limit=6, desc=True)["events"]]
+        self.assertEqual(six, list(reversed(asc_ids[-6:])))
+
+        # Two-page split: concatenated pages reconstruct the full desc order
+        page1 = store.logs(self.path, "seq", limit=5, desc=True)
+        self.assertIsNotNone(page1["next_offset"])
+        page2 = store.logs(self.path, "seq", limit=5, offset=page1["next_offset"], desc=True)
+        self.assertIsNone(page2["next_offset"])
+        p1_ids = [e["id"] for e in page1["events"]]
+        p2_ids = [e["id"] for e in page2["events"]]
+        self.assertEqual(p1_ids + p2_ids, desc_ids)
+
+
     def test_waiting_filter_paginates_initial_tasks_and_corrections_with_true_status(self):
         for task_id in ("initial", "correction", "review", "unrelated"):
             store.create(self.path, self.record(task_id, repository="/other" if task_id == "unrelated" else "/repo"))
