@@ -12,13 +12,17 @@ import signal
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import uuid
+from pathlib import Path
 
 if __package__:
-    from . import task_archive, task_cleanup, task_git, task_service, task_store
+    from . import isolated_git, isolated_worker, task_archive, task_cleanup, task_git, task_service, task_store
 else:
+    import isolated_git
+    import isolated_worker
     import task_archive
     import task_cleanup
     import task_git
@@ -391,8 +395,10 @@ def tools_for_host():
         tool("cleanup_task", "Explicitly remove the assigned worktree after integration, preserving the task "
              "branch and recorded results. Requires its approved review ID.",
              {**task, "review_id": {"type": "string"}}, ["task_id", "review_id"]),
-        tool("recover_task", "Check an interrupted running task immediately. The service also reconciles these automatically once the worker lease is free.",
-             {**task, "worker_stopped": {"type": "boolean"}}, ["task_id", "worker_stopped"]),
+        tool("recover_task", "Confirm a worker has stopped to reconcile an interrupted running task. For a failed "
+             "isolated Claude task, set complete_pending_transfer to recover its preserved Git transfer for manual review.",
+             {**task, "worker_stopped": {"type": "boolean"},
+              "complete_pending_transfer": {"type": "boolean"}}, ["task_id", "worker_stopped"]),
         tool("cancel_task", "Cancel queued work or request termination of a running worker from any chat.", task, ["task_id"]),
     ])
     if "claude" in agents:
@@ -983,7 +989,12 @@ def execute(agent, task, mode, cwd, timeout, profile=None, task_id=None,
         for _, reader, _ in readers:
             drain_reader(reader, process.pid)
         raw = readers[0][2]()
-        if managed_claude:
+        if (image and code == isolated_worker.TRANSFER_PENDING_EXIT
+                and raw == isolated_worker.TRANSFER_PENDING_MARKER + "\n"):
+            output = ("The isolated Git transfer is pending. Use recover_task with worker_stopped and "
+                      "complete_pending_transfer set to true to recover it for manual review.")
+            usage = None
+        elif managed_claude:
             code, output, usage = managed_claude_result(code, raw, readers[1][2](), metadata, resume_session_id)
         else:
             code = agent_exit_status(agent, code, raw)
@@ -1224,6 +1235,37 @@ def cleanup_task(record):
     return task_store.cleanup_progress(USAGE_DB, record["task_id"], finished=True)
 
 
+def _complete_pending_transfer(record):
+    image = EXECUTION.get("claude_worker_image")
+    if not image or agent_parser(record["agent"]) != "claude":
+        raise ValueError("Recovery requires an isolated Claude worker")
+    task_id = record["task_id"]
+    recovered = record["status"] == "awaiting_review" and task_store.transfer_was_recovered(USAGE_DB, task_id)
+    if record["status"] != "failed" and not recovered:
+        raise ValueError("Pending Git transfer recovery requires a failed task")
+    task_git.verify(record)
+    ident = record["branch"].rsplit("-", 1)[-1]
+    attempt = Path(USAGE_DB).parent / "isolated-tasks" / ident / "attempt"
+    pending = attempt / "pending.json"
+    if recovered:
+        pending.unlink(missing_ok=True)
+        return record
+    if not pending.is_file() or not (attempt / "git").is_dir() or not (attempt / "gitfile").is_file():
+        raise ValueError("No preserved pending Git transfer was found for this task")
+    saved = isolated_git.Seed(**json.loads(pending.read_bytes()))
+    with tempfile.TemporaryDirectory(prefix="strauss-recover-") as directory:
+        # Docker cannot create a child mountpoint after /work has been mounted read-only.
+        empty_tree = Path(directory)
+        (empty_tree / ".git").touch()
+        container = isolated_worker.ProjectContainer(empty_tree, attempt, image, ident, record["relative_cwd"])
+        container.stop()
+        isolated_git.capture(record, saved, container.git)
+    # Capture can be replayed if the ledger write fails before the event is committed.
+    updated = task_store.recover_transfer(USAGE_DB, task_id)
+    pending.unlink(missing_ok=True)
+    return updated
+
+
 def task_operation(name, args):
     if not isinstance(args, dict):
         raise ValueError("arguments must be an object")
@@ -1281,9 +1323,15 @@ def task_operation(name, args):
                     raise
             return json_result(task_summary(updated))
         if name == "recover_task":
-            if record["status"] != "running" or args.get("worker_stopped") is not True:
-                raise ValueError("recovery requires an interrupted running task and confirmation its worker stopped")
-            return json_result(task_summary(task_store.interrupted(USAGE_DB, task_id)))
+            if args.get("worker_stopped") is not True:
+                raise ValueError("recovery requires confirmation its worker stopped")
+            if type(args.get("complete_pending_transfer", False)) is not bool:
+                raise ValueError("complete_pending_transfer must be a boolean")
+            if not args.get("complete_pending_transfer", False):
+                if record["status"] != "running":
+                    raise ValueError("recovery requires an interrupted running task and confirmation its worker stopped")
+                return json_result(task_summary(task_store.interrupted(USAGE_DB, task_id)))
+            return json_result(task_summary(_complete_pending_transfer(record)))
         raise ValueError("unknown task operation")
 
 

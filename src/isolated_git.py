@@ -131,7 +131,7 @@ def _private_oid(run_git, argv):
     return git._require_oid(run_git(["--no-replace-objects", *argv]).decode("ascii").strip())
 
 
-def _validated_pack(record, original, received, head, staged, output):
+def _validated_pack(record, received, head, staged, output):
     # The worker may change its Git config, refs, index or pack output. The host
     # only interprets object data in a new bare repository with no alternates.
     with tempfile.TemporaryDirectory(prefix="strauss-git-import-") as directory:
@@ -142,12 +142,13 @@ def _validated_pack(record, original, received, head, staged, output):
         if git._small(quarantine, "cat-file", "-t", head) != "commit" or (
                 git._small(quarantine, "cat-file", "-t", staged) != "tree"):
             raise ValueError("The isolated Git export does not contain a commit and an index tree")
-        if not git._ancestor(quarantine, original.head, head):
-            raise ValueError("The isolated worker HEAD must descend from the initial task HEAD")
-        links = git._base_links(quarantine, record["base_commit"])
+        base = record["base_commit"]
+        if not git._ancestor(quarantine, base, head):
+            raise ValueError("The isolated worker HEAD must descend from the pinned task base")
+        links = git._base_links(quarantine, base)
         for treeish in (head, staged):
             git._same_links(links, git._gitlinks(quarantine, "ls-tree", "-r", "-z", treeish))
-        _host_pack(quarantine, (head, staged, "^" + original.head), output)
+        _host_pack(quarantine, (head, staged, "^" + base), output)
 
 
 def capture(record, original, run_git):
@@ -166,7 +167,7 @@ def capture(record, original, run_git):
             if received.tell() > _MAX_PACK_BYTES:
                 raise ValueError("The isolated Git export exceeded its object transfer limit")
             received.seek(0)
-            _validated_pack(record, original, received, head, staged, validated)
+            _validated_pack(record, received, head, staged, validated)
         with git.repository_lock(record):
             tree, _ = git._verify_tree(record)
             _recover(record, tree)

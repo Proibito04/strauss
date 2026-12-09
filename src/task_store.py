@@ -513,6 +513,24 @@ def interrupted(path, task_id):
         return _task(db, task_id)
 
 
+RECOVERED_TRANSFER = "Recovered the pending Git transfer. Manual review required."
+
+
+def transfer_was_recovered(path, task_id):
+    with _transaction(path) as db:
+        event = db.execute("""SELECT status, is_result, output FROM task_events
+                            WHERE task_id=? ORDER BY id DESC LIMIT 1""", (_id(task_id),)).fetchone()
+        return event is not None and tuple(event) == ("awaiting_review", 0, RECOVERED_TRANSFER)
+
+
+def recover_transfer(path, task_id):
+    with _transaction(path, write=True) as db:
+        if _row(db, task_id)["status"] != "failed":
+            raise ValueError("Pending Git transfer recovery requires a failed task")
+        _transition(db, task_id, "awaiting_review", output=RECOVERED_TRANSFER)
+        return _task(db, task_id)
+
+
 def finish(path, task_id, *, status, output="", error=None, claude_session_id=None,
            duration_seconds=0, usage=None, exit_code=None, timed_out=False):
     if status not in ("awaiting_review", "failed", "cancelled"):

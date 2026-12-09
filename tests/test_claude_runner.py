@@ -7,6 +7,7 @@ import unittest
 from unittest import mock
 
 from src import agent_orchestrator as bridge
+from src import isolated_worker
 
 
 SESSION = "adb81939-360f-4e8a-befd-2c2fdf6cf39e"
@@ -130,3 +131,31 @@ class ClaudeRunnerTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "UUID"):
             self.run_agent("unused", resume_session_id="--auto")
         self.assertFalse((self.directory / "args").exists())
+
+    def test_isolated_transfer_failure_is_reported_and_counted(self):
+        # Exercise the managed process and ledger boundary without a model or Docker daemon.
+        wrapper = self.directory / "fixture_guard.py"
+        wrapper.write_text("import sys\nsys.stdin.buffer.readline()\n"
+                           f"print({isolated_worker.TRANSFER_PENDING_MARKER!r})\n"
+                           f"sys.exit({isolated_worker.TRANSFER_PENDING_EXIT})\n")
+        real_popen = bridge.subprocess.Popen
+
+        def launch(argv, **kwargs):
+            self.assertEqual(Path(argv[2]).name, "native_guard.py")
+            return real_popen([sys.executable, "-I", str(wrapper)], **kwargs)
+
+        record = dict(repository=str(self.directory), relative_cwd=".", worktree=str(self.directory),
+                      branch="task-branch", base_commit="a" * 40)
+        with tempfile.TemporaryFile() as lock, mock.patch.object(bridge.subprocess, "Popen", side_effect=launch):
+            with mock.patch.dict(bridge.EXECUTION, {"claude_worker_image": "sha256:" + "0" * 64}):
+                result, metadata = self.run_agent("", fd=lock.fileno(), isolated_record=record, task_id="capture")
+        self.assertEqual(result[0], isolated_worker.TRANSFER_PENDING_EXIT)
+        self.assertIn("complete_pending_transfer", result[1])
+        self.assertFalse(metadata)
+        self.assertEqual(bridge.usage_data({"task_id": "capture"})["total_calls"], 1)
+
+    def test_native_stderr_cannot_override_a_valid_result(self):
+        output = json.dumps(dict(type="result", result="done", session_id=SESSION))
+        result, metadata = self.run_agent(output, stderr=isolated_worker.TRANSFER_PENDING_MARKER)
+        self.assertEqual(result[:2], (0, "done"))
+        self.assertEqual(metadata["claude_session_id"], SESSION)
