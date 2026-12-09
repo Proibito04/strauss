@@ -1,4 +1,5 @@
 """Private task Git metadata, review handoff, and restart regression tests."""
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -6,7 +7,8 @@ import tempfile
 import unittest
 from unittest import mock
 
-from src import isolated_git, task_git
+from src import agent_orchestrator as bridge
+from src import isolated_git, isolated_worker, task_git, task_store
 
 
 def git(cwd, *args):
@@ -135,3 +137,88 @@ class IsolatedGitTests(unittest.TestCase):
         resumed = isolated_git.seed(self.record, self.run_git)
         self.assertNotEqual(resumed.head, state.head)
         self.assertEqual(self.run_git(["show", "HEAD:file"]), b"committed\n")
+
+    def test_amending_a_commit_from_an_earlier_attempt_preserves_the_index_and_working_tree(self):
+        (self.tree / "file").write_text("first attempt\n")
+        git(self.tree, "commit", "-qam", "initial task change")
+        seed = isolated_git.seed(self.record, self.run_git)
+        (self.tree / "file").write_text("correction\n")
+        self.run_git(["commit", "--amend", "-qam", "amended task change"])
+        amended = self.run_git(["rev-parse", "HEAD"]).decode().strip()
+        self.assertNotEqual(amended, seed.head)
+        self.assertEqual(self.run_git(["rev-parse", "HEAD^"]).decode().strip(), self.record["base_commit"])
+        staged = self.tree / "new"
+        staged.write_text("staged\n")
+        self.run_git(["add", "new"])
+        staged.write_text("working\n")
+
+        self.assertEqual(isolated_git.capture(self.record, seed, self.run_git), amended)
+        self.assertEqual(isolated_git.capture(self.record, seed, self.run_git), amended)
+        self.private = self.root / "next-attempt"
+        self.assertEqual(isolated_git.seed(self.record, self.run_git).head, amended)
+        self.assertEqual(self.run_git(["show", ":new"]), b"staged\n")
+        self.assertEqual(staged.read_text(), "working\n")
+
+    def create_recovery_task(self):
+        db = self.root / "state" / "usage.sqlite3"
+        self.enterContext(mock.patch.object(bridge, "USAGE_DB", str(db)))
+        self.enterContext(mock.patch.dict(bridge.EXECUTION, {"claude_worker_image": "sha256:" + "0" * 64}))
+        task_store.create(db, dict(self.record, task_id="job", title="Fix", agent="claude", description="Fix",
+                                  chat_id="chat", profile="native", model="cli-default"))
+        task_store.start(db, "job")
+        attempt = db.parent / "isolated-tasks" / self.record["branch"].rsplit("-", 1)[-1] / "attempt"
+        attempt.mkdir(parents=True)
+        args = {"task_id": "job", "worker_stopped": True, "complete_pending_transfer": True}
+        return db, attempt, args
+
+    def test_pending_transfer_survives_an_interrupted_audit_and_retries_once(self):
+        db, attempt, args = self.create_recovery_task()
+        task_store.finish(db, "job", status="failed", exit_code=1, error="Worker failed")
+        before = task_store.logs(db, "job")["events"]
+        self.private = attempt / "git"
+        seed = isolated_git.seed(self.record, self.run_git)
+        (self.tree / "file").write_text("preserved change\n")
+        self.run_git(["commit", "-qam", "worker change"])
+        amended = self.run_git(["rev-parse", "HEAD"]).decode().strip()
+        (attempt / "gitfile").write_text("gitdir: /task-git\n")
+        pending = attempt / "pending.json"
+        pending.write_text(json.dumps(seed._asdict()))
+        external = self.root / "cache-entry"
+        external.touch()
+        os.link(external, self.tree / "installed-dependency")
+
+        def container_git(container, args, **streams):
+            self.assertNotEqual(container.tree, self.tree)
+            self.assertTrue((container.tree / ".git").is_file())
+            self.assertFalse((container.tree / "installed-dependency").exists())
+            return self.run_git(args, **streams)
+
+        self.enterContext(mock.patch.object(isolated_worker.ProjectContainer, "stop"))
+        self.enterContext(mock.patch.object(isolated_worker.ProjectContainer, "git", new=container_git))
+        with task_store.task_lock(db, "job"), self.assertRaisesRegex(ValueError, "busy"):
+            bridge.task_operation("recover_task", args)
+        with mock.patch.object(task_store, "recover_transfer", side_effect=RuntimeError("ledger stopped")):
+            with self.assertRaisesRegex(RuntimeError, "ledger stopped"):
+                bridge.task_operation("recover_task", args)
+        self.assertEqual(git(self.tree, "rev-parse", "HEAD").decode(), amended)
+        self.assertTrue(pending.is_file())
+        self.assertEqual(task_store.logs(db, "job")["events"], before)
+
+        for _ in range(2):
+            result = bridge.task_operation("recover_task", args)["structuredContent"]
+            self.assertEqual(result["status"], "awaiting_review")
+            self.assertIsNone(result["claude_session_id"])
+            self.assertEqual(result["review_attempts"], 0)
+        history = task_store.logs(db, "job")["events"]
+        self.assertEqual(history[:-1], before)
+        self.assertEqual(history[-1]["output"], task_store.RECOVERED_TRANSFER)
+        self.assertTrue(os.path.samefile(external, self.tree / "installed-dependency"))
+
+    def test_normal_worker_result_is_distinct_from_the_recovery_audit(self):
+        db, attempt, args = self.create_recovery_task()
+        task_store.finish(db, "job", status="awaiting_review", output=task_store.RECOVERED_TRANSFER, exit_code=0)
+        pending = attempt / "pending.json"
+        pending.write_text("unrelated")
+        with self.assertRaisesRegex(ValueError, "failed task"):
+            bridge.task_operation("recover_task", args)
+        self.assertEqual(pending.read_text(), "unrelated")

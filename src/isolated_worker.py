@@ -22,6 +22,19 @@ else:
     from . import isolated_claude, isolated_git, task_git
 
 DOCKER = ["/usr/bin/docker", "--host", "unix:///var/run/docker.sock"]
+TRANSFER_PENDING_EXIT = 75
+TRANSFER_PENDING_MARKER = "strauss: isolated Git transfer pending"
+
+
+class TransferPending(RuntimeError):
+    pass
+
+
+def capture_pending(record, seed, run_git):
+    try:
+        return isolated_git.capture(record, seed, run_git)
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+        raise TransferPending from exc
 
 
 def bind(source, destination, *, readonly=False):
@@ -161,7 +174,7 @@ def run(record, image, state_root, binary, prompt, model, resume, timeout, origi
     pending = attempt / "pending.json"
     if pending.exists():
         saved = isolated_git.Seed(**json.loads(pending.read_bytes()))
-        isolated_git.capture(record, saved, container.git)
+        capture_pending(record, saved, container.git)
     shutil.rmtree(attempt)
     private_dir(attempt)
     private_dir(attempt / "git")
@@ -185,7 +198,7 @@ def run(record, image, state_root, binary, prompt, model, resume, timeout, origi
                 if len(text) > 2 * 1024 * 1024:
                     raise RuntimeError("Claude response exceeded the transport limit")
     finally:
-        isolated_git.capture(record, seeded, container.git)
+        capture_pending(record, seeded, container.git)
         pending.unlink()
         shutil.rmtree(attempt)
     sys.stdout.buffer.write(text)
@@ -198,6 +211,9 @@ if __name__ == "__main__":
     signal.signal(signal.SIGTERM, terminate)
     try:
         sys.exit(run(**json.loads(sys.argv[1])))
+    except TransferPending:
+        print(TRANSFER_PENDING_MARKER)
+        sys.exit(TRANSFER_PENDING_EXIT)
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
         print("Isolated worker:", error, file=sys.stderr)
         sys.exit(1)
